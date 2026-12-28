@@ -1,0 +1,9 @@
+out/
+.cdp_key
+*.csv
+*.zip
+*.db
+demo_data/
+demo_out/
+__pycache__/
+.venv/
