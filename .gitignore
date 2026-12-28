@@ -1,4 +1,4 @@
-out/
+/out/
 .cdp_key
 *.csv
 *.zip
@@ -7,3 +7,5 @@ demo_data/
 demo_out/
 __pycache__/
 .venv/
+.pytest_cache/
+DEMO.md

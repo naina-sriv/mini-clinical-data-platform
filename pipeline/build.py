@@ -2,8 +2,11 @@ import csv
 import hashlib
 import json
 import math
+import os
 import re
+import shutil
 import sqlite3
+import tempfile
 from collections import Counter
 from contextlib import closing
 from datetime import date, timedelta
@@ -60,7 +63,13 @@ class Builder:
         self.patients = {}
         self.seen_ids = set()
         self.identifiers = set()
+        self.short_identifiers = set()
         self.rows_read = Counter()
+        self.normalizations = Counter()
+
+    def _count_timestamp(self, raw_text):
+        if raw_text and ("T" in raw_text or " " in raw_text):
+            self.normalizations["timestamps_truncated_to_date"] += 1
 
     def log(self, file, line, reason, action="rejected"):
         self.db.execute(
@@ -98,6 +107,9 @@ class Builder:
             self.identifiers.update(
                 row[c] for c in privacy.IDENTIFYING_COLUMNS if row.get(c)
             )
+            self.short_identifiers.update(
+                row[c] for c in privacy.NAME_ID_COLUMNS if row.get(c)
+            )
             raw_id, birth = row["Id"], rules.parse_date(row["BIRTHDATE"])
             if not raw_id:
                 self.log(file, line, "blank patient ID")
@@ -124,6 +136,8 @@ class Builder:
                         )
                     else:
                         death = parsed
+                        self._count_timestamp(row["DEATHDATE"])
+                self._count_timestamp(row["BIRTHDATE"])
                 pid = privacy.pseudonym(self.key, raw_id)
                 shift = (
                     privacy.date_shift(self.key, raw_id)
@@ -155,6 +169,7 @@ class Builder:
         elif not _CODE.match(row["CODE"]):
             self.log(file, line, "blank or malformed code")
         else:
+            self._count_timestamp(row[date_col])
             return pid, when, shift
         return None
 
@@ -168,6 +183,7 @@ class Builder:
         if stop > self.as_of:
             self.log(file, line, "future STOP cleared, row kept", "changed")
             return None
+        self._count_timestamp(raw_stop)
         return (stop + shift).isoformat()
 
     def load_conditions(self):
@@ -198,10 +214,13 @@ class Builder:
                 self.log(file, line, "blank drug name")
                 continue
             stop = self._clean_stop(file, line, row["STOP"], start, shift)
+            generic = " / ".join(names)
+            if generic != desc.lower():
+                self.normalizations["medication_names_normalised"] += 1
             med_id = self.db.execute(
                 "INSERT INTO medication(pid, code, generic, start, stop) "
                 "VALUES (?,?,?,?,?)",
-                (pid, row["CODE"], " / ".join(names), (start + shift).isoformat(), stop),
+                (pid, row["CODE"], generic, (start + shift).isoformat(), stop),
             ).lastrowid
             self.db.executemany(
                 "INSERT INTO ingredient VALUES (?,?)", [(med_id, n) for n in names]
@@ -217,13 +236,31 @@ class Builder:
                 self.log(file, line, "blank VALUE")
                 continue
             pid, when, shift = checked
-            num, text = None, row["VALUE"]
-            try:
-                parsed = float(row["VALUE"])
-                if math.isfinite(parsed):
+            obs_type = row.get("TYPE", "").strip().lower()
+            raw_value = row["VALUE"]
+            num, text = None, raw_value
+            if obs_type == "text":
+                num, text = None, raw_value
+            elif obs_type == "numeric":
+                try:
+                    parsed = float(raw_value)
+                except ValueError:
+                    self.log(file, line, "malformed numeric VALUE")
+                    continue
+                if not math.isfinite(parsed):
+                    self.log(file, line, "non-finite numeric VALUE (NaN/Inf)")
+                    continue
+                num, text = parsed, None
+            else:
+                try:
+                    parsed = float(raw_value)
+                except ValueError:
+                    pass
+                else:
+                    if not math.isfinite(parsed):
+                        self.log(file, line, "non-finite numeric VALUE (NaN/Inf)")
+                        continue
                     num, text = parsed, None
-            except ValueError:
-                pass
             self.db.execute(
                 "INSERT INTO observation VALUES (?,?,?,?,?,?,?)",
                 (
@@ -260,10 +297,21 @@ class Builder:
             if code in rules.CANONICAL_UNIT:
                 target = rules.CANONICAL_UNIT[code]
             else:
-                best = max(totals[code], key=totals[code].get)
-                target = next(u for u in found if u.lower() == best)
+                non_blank = {k: v for k, v in totals[code].items() if k}
+                if non_blank:
+                    best = max(non_blank, key=non_blank.get)
+                    target = next(u for u in found if u.lower() == best)
+                else:
+                    target = ""
             for unit in found:
                 if unit == target:
+                    continue
+                if unit == "" and target != "":
+                    self._drop_obs(
+                        "code=? AND unit=?",
+                        (code, unit),
+                        "missing unit where standard unit is known",
+                    )
                     continue
                 if unit.lower() == target.lower():
                     self.db.execute(
@@ -372,19 +420,44 @@ class Builder:
             "SELECT file, action, reason, COUNT(*) FROM issue "
             "GROUP BY 1,2,3 ORDER BY 1,2,3"
         ).fetchall()
-        tables = {"patients.csv": "patient", "conditions.csv": "condition", "medications.csv": "medication", "observations.csv": "observation"}
+        action_totals = Counter()
+        reason_totals = Counter()
+        for f, a, r, n in issues:
+            action_totals[(f, a)] += n
+            reason_totals[r] += n
+        tables = {
+            "patients.csv": "patient",
+            "conditions.csv": "condition",
+            "medications.csv": "medication",
+            "observations.csv": "observation",
+        }
         files = {}
         for file, table in tables.items():
             loaded = self.db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            files[file] = {"rows_read": self.rows_read[file], "rows_loaded": loaded}
+            files[file] = {
+                "rows_read": self.rows_read[file],
+                "rows_loaded": loaded,
+                "rows_rejected": action_totals[(file, "rejected")],
+                "rows_removed": action_totals[(file, "removed")],
+                "rows_changed": action_totals[(file, "changed")],
+            }
         rule_rows = [{"file": f, "action": a, "reason": r, "rows": n} for f, a, r, n in issues]
-        return {"dates_shifted": self.shift_dates, "as_of": self.as_of.isoformat(), "files": files, "rules": rule_rows}
+        normalizations = {
+            "medication_names_normalised": self.normalizations["medication_names_normalised"],
+            "timestamps_truncated_to_date": self.normalizations["timestamps_truncated_to_date"],
+            "units_converted": reason_totals["unit converted"],
+            "unit_cases_normalised": reason_totals["unit case normalised"],
+        }
+        return {
+            "dates_shifted": self.shift_dates,
+            "as_of": self.as_of.isoformat(),
+            "files": files,
+            "rules": rule_rows,
+            "normalizations": normalizations,
+        }
 
     def run(self, out_dir):
         out = Path(out_dir)
-        out.mkdir(parents=True, exist_ok=True)
-        for name in ("clinical.db", "rejects.csv", "report.json"):
-            (out / name).unlink(missing_ok=True)
         try:
             self.load_patients()
             self.load_conditions()
@@ -394,28 +467,60 @@ class Builder:
             self.remove_rare_text()
             self._finalise_tables()
             self.db.executescript(INDEXES)
+
+            leaks = privacy.find_leaks(
+                self.db, self.identifiers, self.short_identifiers
+            )
+            if leaks:
+                raise SystemExit(
+                    f"Leak scan failed, nothing written. Identifiers found in: {leaks}"
+                )
+
             report = self.report()
+            report["leak_gate"] = {"passed": True, "hits": 0}
             self.db.execute(
                 "INSERT INTO meta VALUES (?,?)", ("report", json.dumps(report))
             )
             self.db.commit()
             self.db.execute("VACUUM")
 
-            leaks = privacy.find_leaks(self.db, self.identifiers)
-            if leaks:
-                raise SystemExit(
-                    f"Leak scan failed, nothing written. Identifiers found in: {leaks}"
+            out.mkdir(parents=True, exist_ok=True)
+            names = ("clinical.db", "rejects.csv", "report.json")
+            with tempfile.TemporaryDirectory(prefix=".staging_", dir=out) as tmp:
+                stage = Path(tmp)
+                with closing(sqlite3.connect(stage / "clinical.db")) as disk:
+                    self.db.backup(disk)
+                with open(
+                    stage / "rejects.csv", "w", newline="", encoding="utf-8"
+                ) as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow(["file", "line", "action", "reason"])
+                    writer.writerows(
+                        self.db.execute("SELECT * FROM issue ORDER BY file, line")
+                    )
+                (stage / "report.json").write_text(
+                    json.dumps(report, indent=2), encoding="utf-8"
                 )
 
-            with closing(sqlite3.connect(out / "clinical.db")) as disk:
-                self.db.backup(disk)
-            with open(out / "rejects.csv", "w", newline="", encoding="utf-8") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(["file", "line", "action", "reason"])
-                writer.writerows(
-                    self.db.execute("SELECT * FROM issue ORDER BY file, line")
-                )
-            (out / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+                backup = stage / "prev"
+                backup.mkdir()
+                replaced = []
+                try:
+                    for name in names:
+                        dest = out / name
+                        if dest.exists():
+                            shutil.copy2(dest, backup / name)
+                        os.replace(stage / name, dest)
+                        replaced.append(name)
+                except OSError:
+                    for name in replaced:
+                        prev = backup / name
+                        dest = out / name
+                        if prev.exists():
+                            os.replace(prev, dest)
+                        else:
+                            dest.unlink(missing_ok=True)
+                    raise
             return report
         finally:
             self.db.close()

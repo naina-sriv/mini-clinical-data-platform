@@ -1,0 +1,149 @@
+% SafeCohort | one-page proposal
+% From proposal/, create out/ once, then compile with
+% pdflatex -halt-on-error -output-directory=out PROPOSAL.tex
+% Refresh the revision and results only after repeating the checks in DESIGN.md.
+\documentclass[10pt,letterpaper]{article}
+\usepackage[margin=0.64in,top=0.53in,bottom=0.5in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{tgpagella}
+\usepackage[scale=0.91]{tgheros}
+\usepackage{microtype}
+\DisableLigatures{encoding = *, family = lmtt}
+\usepackage{xcolor}
+\usepackage{ragged2e}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={SafeCohort | Mini Clinical Data Platform},
+  pdfsubject={Project proposal for Dumroo Hackathon 2026, Problem 3}}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0pt}
+
+% Revision and evidence. Keep the demo, experiments and full dataset separate when updating results.
+\newcommand{\draftNumber}{02}
+\newcommand{\revision}{996fcd1}
+\newcommand{\snapshot}{28 December 2026}
+\newcommand{\testsPassed}{92}
+\newcommand{\fixtureResult}{12 of 32}
+\newcommand{\priorRevision}{cfc7f29}
+\newcommand{\priorResult}{66 of 3,539}
+
+% Results from the three isolated Cohort Lab comparisons, separate from the demo.
+\newcommand{\variantA}{12}
+\newcommand{\variantB}{22}
+
+% Proposal typography and colours.
+\definecolor{forest}{HTML}{17594A}
+\definecolor{ink}{HTML}{1E242B}
+\definecolor{muted}{HTML}{505C5A}
+\definecolor{mint}{HTML}{ECF5F2}
+\definecolor{hairline}{HTML}{C2D6CF}
+\newcommand{\labeltext}[1]{{\sffamily\bfseries\fontsize{8.3}{10}\selectfont\textls[85]{#1}}}
+\newcommand{\heading}[1]{\par{\color{forest}\bfseries\fontsize{14.5}{17}\selectfont #1\par}\vspace{3pt}}
+\newcommand{\code}[1]{\mbox{\ttfamily #1}}
+\newcommand{\divider}{\par\nointerlineskip{\color{hairline}\hrule height 0.65pt}\nointerlineskip}
+\newenvironment{halfpage}
+  {\begin{minipage}[t]{0.478\linewidth}\RaggedRight\setlength{\parskip}{0pt}}
+  {\end{minipage}}
+
+\begin{document}
+\color{ink}
+\fontsize{10.5}{13.1}\selectfont
+{\color{forest}\labeltext{DUMROO HACKATHON 2026\quad / \quad PROBLEM 3\quad / \quad HEALTHCARE}
+\hfill\labeltext{PROJECT PROPOSAL\quad / \quad DRAFT \draftNumber}\par}
+\vspace{7pt}
+\divider
+\vspace{12pt}
+{\color{forest}\fontsize{34}{38}\selectfont\bfseries SafeCohort}%
+\hspace{12pt}{\fontsize{18}{22}\selectfont Mini Clinical Data Platform}\par
+\vspace{5pt}
+SafeCohort lets researchers count eligible patients and test study rules without viewing individual records.
+The Streamlit dashboard and FastAPI service share the same read-only queries and privacy checks.\par
+
+\vspace{10pt}
+\begingroup
+\setlength{\fboxsep}{10pt}
+\colorbox{mint}{\begin{minipage}{\dimexpr\linewidth-2\fboxsep\relax}
+  \color{forest}\labeltext{RESEARCH QUESTION}\par
+  \vspace{3pt}
+  \color{ink}\fontsize{12.2}{15}\selectfont
+  How many patients with type 2 diabetes were 18 or older when they first started metformin
+  and had at least one HbA1c result above 5.7\% on a later calendar day?
+\end{minipage}}\par
+\endgroup
+
+\vspace{13pt}
+\begin{halfpage}
+\heading{Who qualifies}
+\code{GET /research-question} counts each patient once. Diabetes (SNOMED~44054006) can appear on any date. We check age at the earliest metformin start across all recognised formulations. HbA1c (\mbox{LOINC 4548-4}) must exceed 5.7\% on a later day, using dates as written.
+
+\vspace{9pt}
+\heading{From four CSVs to SQLite}
+\code{python run.py --data <folder>} links conditions, medications and observations to known patients.
+Python removes exact duplicates before it discards times, preserving distinct tests on the same day.
+
+\smallskip
+The pipeline maps known brands to ingredients and uses one unit per test. It converts HbA1c from
+mmol/mol to percent and rejects blank results, impossible dates and unsupported units.
+
+\smallskip
+\code{rejects.csv} records the file, line, action and reason. The local \code{report.json} accounts for
+loaded, rejected and removed rows and tallies normalisation steps.
+\end{halfpage}\hfill
+\begin{halfpage}
+\heading{Privacy safeguards}
+SafeCohort drops names and addresses, replaces IDs with stable HMAC pseudonyms and scans
+for identifiers before saving. Each patient's dates shift back by one fixed offset of 1 to 365 days.
+Shifting the 18th birthday too preserves eligibility.
+
+\smallskip
+\code{POST /count} combines diagnosis, drug and lab filters. It refuses counts below 10 and those that exclude only 1 to 9 patients.
+The six-stage breakdown hides totals if their difference would expose a small group.
+
+\vspace{9pt}
+\heading{Limits and next steps}
+SQLite avoids a separate server. The build must fit in memory, and drug rules may miss unlisted brands.
+
+\smallskip
+The local demo omits sign-in and query tracking. Comparing counts with and without values of exactly
+5.7\% could isolate one patient. For shared use, we would authenticate users, compare cohorts across
+requests and block differences of 1 to 9 patients.
+\end{halfpage}\par
+
+\vspace{10pt}
+\divider
+\vspace{8pt}
+% Each row compares two new synthetic cohorts with 32 patients apiece.
+\heading{Cohort Lab}
+A plausible count can hide a rule error. Each experiment changes one field for 10 of 32 synthetic patients
+and runs the full pipeline in isolation. Date shifting preserved both counts in all three experiments.\par
+\vspace{4pt}
+\begingroup
+\renewcommand{\arraystretch}{1.08}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lll@{}}
+  \textbf{Rule tested} & \textbf{Variant A (\variantA{} eligible)} & \textbf{Variant B (\variantB{} eligible)} \\
+  HbA1c threshold & Exactly 5.7\% & 5.8\% \\
+  Calendar date & Later on the start date & Next calendar day \\
+  First metformin use & Start at 17, restart at 19 & Start at 18, restart at 19
+\end{tabular*}\par
+\endgroup
+
+\vspace{9pt}
+% Run demo.py and reference_check.py on tests/fixtures.py demo_dataset().
+\heading{Verification}
+All \testsPassed{} tests passed. In the synthetic demo, \textbf{\fixtureResult{} patients} qualified with and without
+date shifting. The independent CSV check agreed. Of 22 observations, the pipeline kept 14, rejected 7 and removed
+1 duplicate. The earlier Coherent run (\code{\priorRevision}) found \priorResult{} eligible patients. A full rerun is pending.
+
+\vspace{8pt}
+\heading{AI usage log}
+AI helped write tests, Cohort Lab and this proposal. An early draft marked a hidden comparison as verified.
+We fixed the label, added a test and rejected a second eligibility calculation in the dashboard.
+
+\vfill
+\divider
+\vspace{7pt}
+{\sffamily\fontsize{8.7}{10}\selectfont\color{muted}
+Data source\enspace MITRE Coherent Data Set (CC BY 4.0)
+\hfill Code \code{\revision}\quad / \quad \snapshot\par}
+\end{document}

@@ -172,7 +172,7 @@ def test_api_counts_and_refusals(tmp_path):
 
     assert client.get("/health").json() == {"status": "ok", "mode": "local"}
     home = client.get("/")
-    assert home.status_code == 200 and "Trialpath" in home.text
+    assert home.status_code == 200 and "SafeCohort" in home.text
     assert client.get("/report").json()["files"]["patients.csv"]["rows_loaded"] == 32
     catalog = client.get("/catalog").json()
     assert catalog["diagnoses"] == [{"code": "44054006", "patients": 12}]
