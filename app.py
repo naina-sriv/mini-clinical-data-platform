@@ -153,7 +153,9 @@ def main():
                 chart_rows[f"{s['step']}. {s['label']}"] = s["patients"]
         st.dataframe(funnel_rows, width="stretch", hide_index=True)
         if chart_rows:
-            st.bar_chart(chart_rows)
+            max_val = max(chart_rows.values()) or 1
+            for label, value in chart_rows.items():
+                st.progress(value / max_val, text=f"{label}: {value:,}")
         with st.expander("Why are some counts hidden?"):
             st.write(
                 "A refusal protects either a group smaller than the minimum threshold or a "
